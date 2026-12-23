@@ -4,14 +4,27 @@ import hmac
 import json
 import os
 import secrets
-import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Integer,
+    MetaData,
+    Table,
+    Text,
+    create_engine,
+    func,
+    inspect,
+    select,
+    text,
+)
 
 
 def load_local_env():
@@ -35,6 +48,14 @@ load_local_env()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 ADMIN_SECRET = os.getenv("ADMIN_SECRET", "")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "portfolio.db")
+RAW_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if RAW_DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = RAW_DATABASE_URL.replace("postgres://", "postgresql://", 1)
+elif RAW_DATABASE_URL:
+    DATABASE_URL = RAW_DATABASE_URL
+else:
+    DATABASE_URL = f"sqlite:///{DATABASE_PATH}"
+
 ALLOWED_ORIGINS = [
     origin.strip()
     for origin in os.getenv(
@@ -44,13 +65,184 @@ ALLOWED_ORIGINS = [
 ]
 TOKEN_TTL_SECONDS = 60 * 60 * 12  # 12 hours
 
+engine_kwargs = {"pool_pre_ping": True}
+if DATABASE_URL.startswith("sqlite"):
+    engine_kwargs["connect_args"] = {"check_same_thread": False}
+
+engine = create_engine(DATABASE_URL, **engine_kwargs)
+metadata = MetaData()
+
+projects_table = Table(
+    "projects",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("title", Text, nullable=False),
+    Column("description", Text, nullable=False),
+    Column("tags", Text, nullable=False),
+    Column("demo_link", Text, default=""),
+    Column("github_link", Text, default=""),
+    Column("image_url", Text, default=""),
+)
+
+profile_table = Table(
+    "profile",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("logo_text", Text),
+    Column("hero_greeting", Text),
+    Column("name", Text),
+    Column("title", Text),
+    Column("description", Text),
+    Column("email", Text),
+    Column("github_url", Text),
+    Column("footer_heading", Text),
+    Column("footer_text", Text),
+    Column("skills_json", Text),
+    Column("photo_url", Text, default=""),
+    Column("linkedin_url", Text, default=""),
+    Column("cv_url", Text, default=""),
+    Column("availability_status", Text, default="Tersedia untuk Kolaborasi"),
+)
+
+messages_table = Table(
+    "messages",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("name", Text, nullable=False),
+    Column("email", Text, nullable=False),
+    Column("message", Text, nullable=False),
+    Column("created_at", Text, nullable=False),
+    Column("is_read", Boolean, nullable=False, default=False),
+)
+
+
+def _ensure_column(conn, table_name: str, col_name: str, col_def: str):
+    inspector = inspect(conn)
+    existing = {col["name"] for col in inspector.get_columns(table_name)}
+    if col_name not in existing:
+        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
+
+
+def init_db():
+    metadata.create_all(engine)
+    with engine.begin() as conn:
+        _ensure_column(conn, "projects", "image_url", "TEXT DEFAULT ''")
+        _ensure_column(conn, "profile", "photo_url", "TEXT DEFAULT ''")
+        _ensure_column(conn, "profile", "linkedin_url", "TEXT DEFAULT ''")
+        _ensure_column(conn, "profile", "cv_url", "TEXT DEFAULT ''")
+        _ensure_column(
+            conn,
+            "profile",
+            "availability_status",
+            "TEXT DEFAULT 'Tersedia untuk Kolaborasi'",
+        )
+
+        profile_count = conn.execute(
+            select(func.count()).select_from(profile_table)
+        ).scalar_one()
+        if profile_count == 0:
+            default_skills = json.dumps(
+                [
+                    {"name": "React", "desc": "Frontend UI & Komponen Interaktif"},
+                    {"name": "Python", "desc": "Backend Logic & FastAPI"},
+                    {"name": "Tailwind CSS", "desc": "Sistem Desain & Responsive Styling"},
+                    {"name": "UI/UX Design", "desc": "Alur Pengguna & Antarmuka"},
+                ]
+            )
+            conn.execute(
+                profile_table.insert().values(
+                    id=1,
+                    logo_text="Raiga.",
+                    hero_greeting="Halo, saya",
+                    name="Raiga",
+                    title="Web & Product Builder · Frontend Developer · UI/UX",
+                    description=(
+                        "Saya merancang dan membangun aplikasi web yang bersih, responsif, "
+                        "dan mudah digunakan—menggabungkan pengembangan frontend dengan React, "
+                        "perancangan UI/UX, serta pengembangan backend menggunakan Python."
+                    ),
+                    email="email@anda.com",
+                    github_url="https://github.com",
+                    footer_heading="Tertarik untuk Berkolaborasi?",
+                    footer_text=(
+                        "Saya saat ini terbuka untuk peluang baru dan kolaborasi "
+                        "proyek web maupun desain antarmuka."
+                    ),
+                    skills_json=default_skills,
+                    photo_url="",
+                    linkedin_url="",
+                    cv_url="",
+                    availability_status="Tersedia untuk Kolaborasi",
+                )
+            )
+
+        projects_count = conn.execute(
+            select(func.count()).select_from(projects_table)
+        ).scalar_one()
+        if projects_count == 0:
+            conn.execute(
+                projects_table.insert(),
+                [
+                    {
+                        "title": "Sistem Kasir Warung Makan",
+                        "description": (
+                            "Aplikasi Point of Sale (POS) sederhana untuk warung makan. "
+                            "Dilengkapi fitur manajemen meja, pencatatan pesanan real-time, "
+                            "dan laporan penjualan harian."
+                        ),
+                        "tags": "React,Python,SQLite",
+                        "demo_link": "/demo/warung-makan",
+                        "github_link": "#",
+                        "image_url": "/images/warung.jpg",
+                    },
+                    {
+                        "title": "Cafe Inventory & Loyalty",
+                        "description": (
+                            "Platform manajemen stok bahan baku cafe terintegrasi dengan "
+                            "sistem poin pelanggan (Loyalty Program). Antarmuka modern "
+                            "dengan mode gelap."
+                        ),
+                        "tags": "React,FastAPI,Tailwind",
+                        "demo_link": "/demo/cafe",
+                        "github_link": "#",
+                        "image_url": "/images/cafe.jpg",
+                    },
+                    {
+                        "title": "Laundry Tracker Apps",
+                        "description": (
+                            "Sistem pelacakan status cucian pelanggan berbasis web. "
+                            "Pelanggan dapat mengecek status pakaian mereka melalui resi digital."
+                        ),
+                        "tags": "React,Python,PostgreSQL",
+                        "demo_link": "/demo/laundry",
+                        "github_link": "#",
+                        "image_url": "/images/laundry.jpg",
+                    },
+                    {
+                        "title": "Kli's Hotel Bali — Boutique Art Hotel",
+                        "description": (
+                            "Website hotel butik modern bernuansa seni di Seminyak, Bali. "
+                            "Dilengkapi widget reservasi interaktif, kode promo, etalase "
+                            "kamar & suite, menu restoran, filter atraksi lokal, dan galeri lightbox."
+                        ),
+                        "tags": "HTML5,Tailwind CSS,JavaScript,UI/UX",
+                        "demo_link": "/demo/klis-hotel",
+                        "github_link": "#",
+                        "image_url": "/images/klis-hotel.jpg",
+                    },
+                ],
+            )
+
+
+init_db()
+
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -95,89 +287,6 @@ def require_admin(authorization: Optional[str] = Header(default=None)):
     return payload
 
 
-def get_db():
-    conn = sqlite3.connect(DATABASE_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db():
-    conn = get_db()
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS projects (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            description TEXT NOT NULL,
-            tags TEXT NOT NULL,
-            demo_link TEXT,
-            github_link TEXT,
-            image_url TEXT DEFAULT ''
-        )
-        """
-    )
-    proj_cols = [row[1] for row in conn.execute("PRAGMA table_info(projects)").fetchall()]
-    if "image_url" not in proj_cols:
-        conn.execute("ALTER TABLE projects ADD COLUMN image_url TEXT DEFAULT ''")
-
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS profile (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            logo_text TEXT,
-            hero_greeting TEXT,
-            name TEXT,
-            title TEXT,
-            description TEXT,
-            email TEXT,
-            github_url TEXT,
-            footer_heading TEXT,
-            footer_text TEXT,
-            skills_json TEXT,
-            photo_url TEXT DEFAULT ''
-        )
-        """
-    )
-    cols = [row[1] for row in conn.execute("PRAGMA table_info(profile)").fetchall()]
-    if "photo_url" not in cols:
-        conn.execute("ALTER TABLE profile ADD COLUMN photo_url TEXT DEFAULT ''")
-
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM profile")
-    if cursor.fetchone()[0] == 0:
-        default_skills = json.dumps(
-            [
-                {"name": "React", "desc": "Frontend UI & Komponen Interaktif"},
-                {"name": "Python", "desc": "Backend Logic & FastAPI"},
-                {"name": "Tailwind CSS", "desc": "Sistem Desain & Responsive Styling"},
-                {"name": "UI/UX Design", "desc": "Alur Pengguna & Antarmuka"},
-            ]
-        )
-        conn.execute(
-            """
-            INSERT INTO profile (
-                id, logo_text, hero_greeting, name, title, description,
-                email, github_url, footer_heading, footer_text, skills_json, photo_url
-            )
-            VALUES (
-                1, 'Raiga.', 'Halo, saya', 'Raiga',
-                'Web & Product Builder · Frontend Developer · UI/UX',
-                'Saya merancang dan membangun aplikasi web yang bersih, responsif, dan mudah digunakan—menggabungkan pengembangan frontend dengan React, perancangan UI/UX, serta pengembangan backend menggunakan Python.',
-                'email@anda.com', 'https://github.com',
-                'Tertarik untuk Berkolaborasi?',
-                'Saya saat ini terbuka untuk peluang baru dan kolaborasi proyek web maupun desain antarmuka.',
-                ?, ''
-            )
-            """,
-            (default_skills,),
-        )
-    conn.commit()
-    conn.close()
-
-
-init_db()
-
-
 # Models
 class ProjectBase(BaseModel):
     title: str
@@ -204,13 +313,50 @@ class ProfileBase(BaseModel):
     footer_text: str
     skills_json: str
     photo_url: Optional[str] = ""
+    linkedin_url: Optional[str] = ""
+    cv_url: Optional[str] = ""
+    availability_status: Optional[str] = "Tersedia untuk Kolaborasi"
+
+
+class MessageCreate(BaseModel):
+    name: str
+    email: str
+    message: str
+
+
+class MessageReadUpdate(BaseModel):
+    is_read: bool
+
+
+class MessageResponse(BaseModel):
+    id: int
+    name: str
+    email: str
+    message: str
+    created_at: str
+    is_read: bool
 
 
 class LoginRequest(BaseModel):
     password: str
 
 
+def _row_to_profile(row_mapping) -> dict:
+    data = dict(row_mapping)
+    data["photo_url"] = data.get("photo_url") or ""
+    data["linkedin_url"] = data.get("linkedin_url") or ""
+    data["cv_url"] = data.get("cv_url") or ""
+    if data.get("availability_status") is None:
+        data["availability_status"] = "Tersedia untuk Kolaborasi"
+    return data
+
+
 # API Routes
+@app.get("/api/health")
+def health_check():
+    return {"status": "ok"}
+
+
 @app.post("/api/login")
 def login(req: LoginRequest):
     if not ADMIN_PASSWORD:
@@ -225,83 +371,164 @@ def login(req: LoginRequest):
 
 @app.get("/api/profile", response_model=ProfileBase)
 def get_profile():
-    conn = get_db()
-    row = conn.execute("SELECT * FROM profile WHERE id = 1").fetchone()
-    conn.close()
-    return dict(row)
+    with engine.connect() as conn:
+        row = conn.execute(select(profile_table).where(profile_table.c.id == 1)).mappings().first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Profil tidak ditemukan")
+        return _row_to_profile(row)
 
 
 @app.put("/api/profile", dependencies=[Depends(require_admin)])
 def update_profile(profile: ProfileBase):
-    conn = get_db()
-    conn.execute(
-        """
-        UPDATE profile
-        SET logo_text=?, hero_greeting=?, name=?, title=?, description=?,
-            email=?, github_url=?, footer_heading=?, footer_text=?, skills_json=?, photo_url=?
-        WHERE id=1
-        """,
-        (
-            profile.logo_text,
-            profile.hero_greeting,
-            profile.name,
-            profile.title,
-            profile.description,
-            profile.email,
-            profile.github_url,
-            profile.footer_heading,
-            profile.footer_text,
-            profile.skills_json,
-            profile.photo_url or "",
-        ),
-    )
-    conn.commit()
-    conn.close()
+    with engine.begin() as conn:
+        conn.execute(
+            profile_table.update()
+            .where(profile_table.c.id == 1)
+            .values(
+                logo_text=profile.logo_text,
+                hero_greeting=profile.hero_greeting,
+                name=profile.name,
+                title=profile.title,
+                description=profile.description,
+                email=profile.email,
+                github_url=profile.github_url,
+                footer_heading=profile.footer_heading,
+                footer_text=profile.footer_text,
+                skills_json=profile.skills_json,
+                photo_url=profile.photo_url or "",
+                linkedin_url=profile.linkedin_url or "",
+                cv_url=profile.cv_url or "",
+                availability_status=profile.availability_status or "",
+            )
+        )
     return {"message": "Profil berhasil diperbarui"}
 
 
 @app.get("/api/projects", response_model=List[ProjectResponse])
 def get_projects():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM projects ORDER BY id DESC")
-    rows = cursor.fetchall()
-    conn.close()
-    return [dict(row) for row in rows]
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(projects_table).order_by(projects_table.c.id.desc())
+        ).mappings().all()
+        return [dict(r) for r in rows]
 
 
 @app.post("/api/projects", response_model=ProjectResponse, dependencies=[Depends(require_admin)])
 def create_project(project: ProjectBase):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO projects (title, description, tags, demo_link, github_link, image_url)
-        VALUES (?, ?, ?, ?, ?, ?)
-        """,
-        (
-            project.title,
-            project.description,
-            project.tags,
-            project.demo_link,
-            project.github_link,
-            project.image_url,
-        ),
-    )
-    conn.commit()
-    new_id = cursor.lastrowid
-    conn.close()
+    with engine.begin() as conn:
+        result = conn.execute(
+            projects_table.insert().values(
+                title=project.title,
+                description=project.description,
+                tags=project.tags,
+                demo_link=project.demo_link or "",
+                github_link=project.github_link or "",
+                image_url=project.image_url or "",
+            )
+        )
+        new_id = result.inserted_primary_key[0]
     return {**project.model_dump(), "id": new_id}
+
+
+@app.put(
+    "/api/projects/{project_id}",
+    response_model=ProjectResponse,
+    dependencies=[Depends(require_admin)],
+)
+def update_project(project_id: int, project: ProjectBase):
+    with engine.begin() as conn:
+        result = conn.execute(
+            projects_table.update()
+            .where(projects_table.c.id == project_id)
+            .values(
+                title=project.title,
+                description=project.description,
+                tags=project.tags,
+                demo_link=project.demo_link or "",
+                github_link=project.github_link or "",
+                image_url=project.image_url or "",
+            )
+        )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Project not found")
+    return {**project.model_dump(), "id": project_id}
 
 
 @app.delete("/api/projects/{project_id}", dependencies=[Depends(require_admin)])
 def delete_project(project_id: int):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM projects WHERE id = ?", (project_id,))
-    conn.commit()
-    if cursor.rowcount == 0:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Project not found")
-    conn.close()
+    with engine.begin() as conn:
+        result = conn.execute(
+            projects_table.delete().where(projects_table.c.id == project_id)
+        )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Project not found")
     return {"message": "Project deleted successfully"}
+
+
+@app.post("/api/messages", response_model=MessageResponse)
+def create_message(msg: MessageCreate):
+    name = msg.name.strip()
+    email = msg.email.strip()
+    body = msg.message.strip()
+    if not name or not email or not body or "@" not in email:
+        raise HTTPException(status_code=400, detail="Nama, email valid, dan pesan wajib diisi.")
+    created_at = datetime.now(timezone.utc).isoformat()
+    with engine.begin() as conn:
+        result = conn.execute(
+            messages_table.insert().values(
+                name=name,
+                email=email,
+                message=body,
+                created_at=created_at,
+                is_read=False,
+            )
+        )
+        new_id = result.inserted_primary_key[0]
+    return {
+        "id": new_id,
+        "name": name,
+        "email": email,
+        "message": body,
+        "created_at": created_at,
+        "is_read": False,
+    }
+
+
+@app.get(
+    "/api/messages",
+    response_model=List[MessageResponse],
+    dependencies=[Depends(require_admin)],
+)
+def get_messages():
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(messages_table).order_by(messages_table.c.id.desc())
+        ).mappings().all()
+        return [dict(r) for r in rows]
+
+
+@app.patch(
+    "/api/messages/{message_id}/read",
+    dependencies=[Depends(require_admin)],
+)
+def mark_message_read(message_id: int, payload: MessageReadUpdate):
+    with engine.begin() as conn:
+        result = conn.execute(
+            messages_table.update()
+            .where(messages_table.c.id == message_id)
+            .values(is_read=payload.is_read)
+        )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Pesan tidak ditemukan")
+    return {"id": message_id, "is_read": payload.is_read}
+
+
+@app.delete("/api/messages/{message_id}", dependencies=[Depends(require_admin)])
+def delete_message(message_id: int):
+    with engine.begin() as conn:
+        result = conn.execute(
+            messages_table.delete().where(messages_table.c.id == message_id)
+        )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Pesan tidak ditemukan")
+    return {"message": "Pesan berhasil dihapus"}
